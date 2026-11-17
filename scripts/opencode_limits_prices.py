@@ -315,7 +315,16 @@ class TableRenderer:
     группами колонок). column_colors — список длиной n: ANSI-код цвета для
     каждой колонки или ""/None — без цвета. Цвет оборачивается поверх уже
     выровненной ячейки, поэтому ширина колонок не разъезжается.
+    Ячейки могут уже содержать ANSI-коды (частичная подсветка): ширина
+    считается по видимой длине без escape-последовательностей.
     """
+
+    _ANSI = re.compile(r"\033\[[0-9;]*m")
+
+    @classmethod
+    def _visible_len(cls, cell: str) -> int:
+        """Длина ячейки без ANSI escape-последовательностей."""
+        return len(cls._ANSI.sub("", cell))
 
     @staticmethod
     def render(
@@ -336,7 +345,7 @@ class TableRenderer:
         if column_colors is None:
             column_colors = [""] * n
         table = [header] + rows
-        widths = [max(len(str(row[i])) for row in table) for i in range(n)]
+        widths = [max(TableRenderer._visible_len(str(row[i])) for row in table) for i in range(n)]
 
         def paint(cell: str, color: str | None) -> str:
             return f"{color}{cell}{RESET}" if color else cell
@@ -344,7 +353,11 @@ class TableRenderer:
         def join_row(cells: list[str]) -> str:
             return cells[0] + "".join(sep + cell for sep, cell in zip(separators, cells[1:]))
 
-        padded = [[str(cell).ljust(widths[i]) for i, cell in enumerate(row)] for row in table]
+        def pad(cell: str, width: int) -> str:
+            text = str(cell)
+            return text + " " * (width - TableRenderer._visible_len(text))
+
+        padded = [[pad(cell, widths[i]) for i, cell in enumerate(row)] for row in table]
         colored = [[paint(cell, column_colors[i]) for i, cell in enumerate(row)] for row in padded]
         sep_line = join_row([paint("-" * w, column_colors[i]) for i, w in enumerate(widths)])
         return "\n".join([join_row(colored[0]), sep_line, *(join_row(r) for r in colored[1:])])
@@ -371,8 +384,10 @@ class GoLimits:
         html_rows: list[dict[str, str]],
         api_models: list[dict],
         descending: bool = True,
+        use_color: bool = False,
     ):
         self._descending = descending
+        self._use_color = use_color
         self._limits: dict[str, dict[str, str]] = {row["id"]: row for row in html_rows}
         self._prices: dict[str, dict[str, str]] = {}
         self._api_names: dict[str, str] = {}
@@ -583,7 +598,8 @@ class GoLimits:
         """Peak-строки модели: по одной на каждый distinct factor+when.
 
         Цены — базовые × factor. "Free"-строки множителей не имеют — пропускаются.
-        Нераспознанный when — fallback-имя "«display», ×N"."""
+        Нераспознанный when — fallback-имя "«display» (×N)"; скобки красятся
+        серым только при включённом цвете (use_color)."""
         price = self._prices.get(key)
         if price is None or all(value == "Free" for value in price.values()):
             return []
@@ -607,9 +623,13 @@ class GoLimits:
             seen.add(dedup)
             desc = self._describe_when(when)
             label = desc if desc else f"×{self._factor_str(factor)}"
+            if self._use_color:
+                name = f"{display} {OTHER_COLOR}({label}){RESET}"
+            else:
+                name = f"{display} ({label})"
             rows.append(
                 [
-                    f"{display}, {label}",
+                    name,
                     self._multiply(price["Input"], factor),
                     self._multiply(price["Output"], factor),
                     self._multiply(price["Cached Read"], factor),
@@ -848,7 +868,7 @@ class OpenCodeReport:
             models_table = PageParser(models_page).find_table(ZEN_PRICING_HEADERS)
         except RuntimeError as exc:
             raise RuntimeError(f"Источник Models (docs {URL_MODELS}): {exc}")
-        self._limits = GoLimits(console_rows, go_api["data"], GO_SORT_DESCENDING)
+        self._limits = GoLimits(console_rows, go_api["data"], GO_SORT_DESCENDING, use_color)
         self._zen = ZenPricing(models_table)
         self._use_color = use_color
 
