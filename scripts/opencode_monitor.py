@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Мониторинг таблиц OpenCode Go/Go Plus/Go Teams (лимиты запросов и цены) и
+"""Мониторинг лимитов/цен OpenCode Go и Go Plus и
 Console Models (бывш. Zen: цены, устаревание).
 
 Однофайловый скрипт осознанно НЕ разбивается на модули, даже при превышении
@@ -9,11 +9,28 @@ state.json + Telegram), разрез на модули только усложн
 (константы → env/log → fetch/парсинг → diff/сообщение → state/main).
 
 Скрипт периодически (cron) проверяет:
-https://opencode.ai/docs/console/go/
-https://opencode.ai/docs/console/models/
+https://opencode.ai/console/go (таблица моделей: относительные лимиты
+запросов за 5 часов и месячный лимит в $ для Go и Go Plus;
+строки tr[data-model], имя в span.console-go-models-model-name,
+два span.sr-only: «Go: <est>; Go Plus: <est2>» и «Go: $<m>; Go Plus: $<m2>»)
+https://opencode.ai/inference/go/v1/models (JSON: цены за 1M токенов, общие
+для Go и Go Plus — вход/выход/cached read/cached write)
+https://opencode.ai/docs/console/models/ (цены Console Models и устаревание)
 хранит снапшот в state.json и при изменениях
 (появление/пропажа моделей, смена Free → платная, изменение лимитов, цен,
-месячного лимита, устаревание) шлёт уведомление в Telegram.
+устаревание) шлёт уведомление в Telegram.
+
+План Go Teams УДАЛЁН и не отслеживается: источники GoTeams/GoTeamsPrices
+и дубли GoPlusPrices больше не собираются (цены одинаковы для Go и Go Plus —
+единственный источник GoPrices); старые ключи GoTeams/GoTeamsPrices/GoPlusPrices
+в state.json молча игнорируются при сравнении и исчезают при следующей записи.
+Недельных («в неделю») и месячных («в месяц») лимитов запросов больше нет —
+у запросов поля {"за 5 часов", "месячный лимит"}; monthly limit из цен удалён
+везде (у цен поля {"вход", "выход", "cached_read", "cached_write"}).
+
+Модели между лимитами и ценами сопоставляются по data-model id
+(нормализация lower().strip()); display name — из HTML консоли,
+fallback — name из API.
 
 Зависимости: pip install requests beautifulsoup4
 
@@ -54,8 +71,10 @@ HTTP_TIMEOUT = 30
 
 DEFAULT_UA = "Mozilla/5.0 (X11; Linux x86_64) opencode-price-monitor/1.0"
 
+GO_CONSOLE_URL = "https://opencode.ai/console/go"
+GO_MODELS_API_URL = "https://opencode.ai/inference/go/v1/models"
+
 PAGES = {
-    "Go": "https://opencode.ai/docs/console/go/",
     # Ключ "Zen" оставлен ради совместимости state.json; страница переехала на Console Models.
     "Zen": "https://opencode.ai/docs/console/models/",
 }
@@ -63,41 +82,34 @@ PAGES = {
 ZEN_HEADERS = {"Model", "Cached Read"}
 DEPRECATED_HEADERS = {"Model", "Deprecation date"}
 
-# Ключи вкладок планов на странице Go; таблицы каждого плана (лимиты и цены)
-# лежат в панели с aria-labelledby="go-requests|pricing-tab-<ключ>".
-GO_PLANS = ("go", "go-plus", "go-teams")
+# Ключи планов консоли Go; обе колонки каждой строки (лимиты и $) лежат
+# в sr-only span'ах строки tr[data-model], вкладок планов больше нет.
+GO_PLANS = ("go", "go-plus")
 
-# Порядок источников в уведомлении и их подписи.
-SOURCE_ORDER = ("Go", "GoPlus", "GoTeams", "GoPrices", "GoPlusPrices", "GoTeamsPrices", "Zen")
+# Порядок источников в уведомлении и их подписи. GoPrices — ЕДИНСТВЕННЫЙ
+# источник цен (цены одинаковы для Go и Go Plus).
+SOURCE_ORDER = ("Go", "GoPlus", "GoPrices", "Zen")
 SOURCE_NAMES = {
-    "Go": "Go (запросы)",
-    "GoPlus": "Go Plus (запросы)",
-    "GoTeams": "Go Teams (запросы)",
+    "Go": "Go (за 5 ч + лимит $)",
+    "GoPlus": "Go Plus (за 5 ч + лимит $)",
     "GoPrices": "Go (цены)",
-    "GoPlusPrices": "Go Plus (цены)",
-    "GoTeamsPrices": "Go Teams (цены)",
     "Zen": "Models (Zen)",
 }
 
 _GO_REQUEST_LABELS = {
     "за 5 часов": "за 5 часов",
-    "в неделю": "в неделю",
-    "в месяц": "в месяц",
+    "месячный лимит": "месячный лимит",
 }
 _GO_PRICE_LABELS = {
     "вход": "Вход",
     "выход": "Выход",
     "cached_read": "Cached Read",
     "cached_write": "Cached Write",
-    "monthly_limit": "Monthly limit",
 }
 FIELD_LABELS = {
     "Go": _GO_REQUEST_LABELS,
     "GoPlus": _GO_REQUEST_LABELS,
-    "GoTeams": _GO_REQUEST_LABELS,
     "GoPrices": _GO_PRICE_LABELS,
-    "GoPlusPrices": _GO_PRICE_LABELS,
-    "GoTeamsPrices": _GO_PRICE_LABELS,
     "Zen": {
         "вход": "Вход",
         "выход": "Выход",
@@ -107,13 +119,12 @@ FIELD_LABELS = {
 }
 
 # Короткие подписи значений для блоков «Появились»/«Пропали».
-_REQUEST_SHORT = {"за 5 часов": "за 5 ч", "в неделю": "неделя", "в месяц": "месяц"}
+_REQUEST_SHORT = {"за 5 часов": "за 5 ч", "месячный лимит": "лимит"}
 _PRICE_DISPLAY = {
     "вход": "вход",
     "выход": "выход",
     "cached_read": "cached read",
     "cached_write": "cached write",
-    "monthly_limit": "monthly limit",
 }
 
 # Завершающий суффикс в скобках, например «(≤ 272K tokens)».
@@ -354,142 +365,215 @@ def _column_indexes(headers: list[str], names: tuple[str, ...]) -> dict[str, int
     return indexes
 
 
-def _parse_request_table(table: Tag) -> ModelTable:
-    """Парсит одну таблицу лимитов запросов.
+def _norm_model_id(value: str) -> str:
+    """Нормализованный ключ модели для сопоставления лимитов и цен: lower().strip().
 
-    Returns:
-        Словарь {модель: {"за 5 часов": ..., "в неделю": ..., "в месяц": ...}}.
+    data-model консоли и id API — стабильные идентификаторы в нижнем регистре,
+    поэтому запросы и цены одной модели получают одинаковый ключ и группируются
+    в один блок уведомления.
     """
-    headers = _header_indexes(table)
-    idx = _column_indexes(
-        headers,
-        ("Model", "Requests per 5 hours", "Requests per week", "Requests per month"),
-    )
-    models = {}
-    for cells in _table_rows(table):
-        if len(cells) <= max(idx.values()):
-            continue
-        models[cells[idx["Model"]]] = {
-            "за 5 часов": cells[idx["Requests per 5 hours"]],
-            "в неделю": cells[idx["Requests per week"]],
-            "в месяц": cells[idx["Requests per month"]],
-        }
-    return models
+    return value.lower().strip()
 
 
-def _parse_price_table(table: Tag) -> ModelTable:
-    """Парсит одну таблицу цен (за 1M токенов и месячный лимит).
+def _parse_go_pair_span(text: str) -> dict[str, str]:
+    """Разбирает sr-only строку вида «Go: 98; Go Plus: 392» в {план: значение}.
 
-    Returns:
-        Словарь {модель: {вход, выход, cached_read, cached_write, monthly_limit}}.
+    Значения возвращаются как на сайте (с запятыми: «1,580», «$15», «∞»).
+    Неизвестные планы (например, «Go Teams», если появится) пропускаются —
+    отслеживаются только GO_PLANS.
     """
-    headers = _header_indexes(table)
-    idx = _column_indexes(
-        headers,
-        ("Model", "Input", "Output", "Cached Read", "Cached Write", "Monthly limit"),
-    )
-    models = {}
-    for cells in _table_rows(table):
-        if len(cells) <= max(idx.values()):
+    values = {}
+    for part in text.split(";"):
+        label, sep, value = part.partition(":")
+        if not sep:
             continue
-        models[cells[idx["Model"]]] = {
-            "вход": cells[idx["Input"]],
-            "выход": cells[idx["Output"]],
-            "cached_read": cells[idx["Cached Read"]],
-            "cached_write": cells[idx["Cached Write"]],
-            "monthly_limit": cells[idx["Monthly limit"]],
-        }
-    return models
+        plan = {"go": "go", "go plus": "go-plus"}.get(_normalize(label).lower())
+        value = _normalize(value)
+        if plan is None or not value:
+            continue
+        values[plan] = value
+    return values
 
 
-def _plan_panel_table(soup: BeautifulSoup, kind: str, plan: str) -> Tag:
-    """Находит таблицу вкладки плана в панели с aria-labelledby.
+def _warn_unpaired_go_models(tables: dict[str, ModelTable]) -> None:
+    """Предупреждает о data-model без пары: id есть в одном плане, но нет в другом.
 
-    Args:
-        soup: распарсенный HTML страницы.
-        kind: тип таблицы на вкладке ("requests" или "pricing").
-        plan: ключ вкладки плана ("go", "go-plus", "go-teams").
+    Новая модель в одном плане не роняет разбор, но о расхождении
+    нужно знать из лога.
+    """
+    go, plus = set(tables["go"]), set(tables["go-plus"])
+    for key in sorted(go ^ plus):
+        only = "go" if key in go else "go-plus"
+        logger.warning("Go: модель %r есть только в плане %r — без пары", key, only)
+
+
+def parse_go_console(soup: BeautifulSoup) -> dict[str, ModelTable]:
+    """Парсит таблицу моделей консоли Go (https://opencode.ai/console/go).
+
+    Каждая строка tr[data-model] содержит имя модели
+    (span.console-go-models-model-name) и два span.sr-only: относительные
+    лимиты («Go: 98; Go Plus: 392») и месячный лимит в долларах
+    («Go: $15; Go Plus: $60», у бесплатных «∞»). Различение span'ов — по
+    наличию «$»; у бесплатных оба span без «$» — тогда по позиции
+    (первый — лимиты, второй — месячный лимит; значения там одинаковые).
 
     Returns:
-        Элемент таблицы этой вкладки.
+        Словарь {"go": {id: {"за 5 часов", "месячный лимит"}},
+        "go-plus": {...}}; ключи — norm id (lower().strip()).
 
     Raises:
-        RuntimeError: панель или таблица не найдена (структура
-            страницы изменилась).
+        RuntimeError: строк tr[data-model] нет (структура страницы изменилась).
     """
-    label = f"go-{kind}-tab-{plan}"
-    panel = soup.select_one(f'[aria-labelledby="{label}"]')
-    if panel is None:
-        raise RuntimeError(f"Не найдена вкладка «{label}» — структура страницы изменилась")
-    table = panel.find("table")
-    if table is None:
-        raise RuntimeError(f"Вкладка «{label}» без таблицы — структура страницы изменилась")
-    return table
-
-
-def _warn_extra_plan_panels(soup: BeautifulSoup, kind: str) -> None:
-    """Предупреждает о вкладках планов за пределами GO_PLANS.
-
-    Новый план («go-max» и т.п.) не ломает разбор, но пока не отслеживается —
-    о его появлении нужно знать из лога.
-    """
-    prefix = f"go-{kind}-tab-"
-    panels = soup.select(f'[aria-labelledby^="{prefix}"]')
-    labels = [str(panel["aria-labelledby"]) for panel in panels]
-    extra = sorted({label[len(prefix) :] for label in labels} - set(GO_PLANS))
-    if extra:
-        logger.warning(
-            "Go: новые вкладки планов вне GO_PLANS (%s): %s — не отслеживаются",
-            kind,
-            ", ".join(extra),
+    tables: dict[str, ModelTable] = {"go": {}, "go-plus": {}}
+    rows = soup.find_all("tr", attrs={"data-model": True})
+    if not rows:
+        raise RuntimeError(
+            "На странице консоли Go нет строк tr[data-model] — "
+            "возможно, изменилась структура страницы"
         )
+    for tr in rows:
+        raw_id = tr.get("data-model", "")
+        key = _norm_model_id(str(raw_id))
+        if not key:
+            logger.warning("Go: строка без data-model — пропущена")
+            continue
+        spans = [
+            _normalize(sp.get_text(" ", strip=True)) for sp in tr.find_all("span", class_="sr-only")
+        ]
+        cands = [p for p in (_parse_go_pair_span(t) for t in spans) if p]
+        monthly = [p for p in cands if any("$" in v for v in p.values())]
+        estimates = [p for p in cands if not any("$" in v for v in p.values())]
+        if monthly and estimates:
+            est, mon = estimates[0], monthly[0]
+        elif len(cands) >= 2:
+            # Бесплатные модели: оба span вида «Go: ∞; Go Plus: ∞» — по позиции.
+            est, mon = cands[0], cands[1]
+        else:
+            logger.warning("Go: строка %r без пары лимитов — пропущена", key)
+            continue
+        for plan in GO_PLANS:
+            if plan in est and plan in mon:
+                tables[plan][key] = {"за 5 часов": est[plan], "месячный лимит": mon[plan]}
+            else:
+                logger.warning("Go: модель %r без значений плана %r — пропущена", key, plan)
+    if not tables["go"] and not tables["go-plus"]:
+        raise RuntimeError("Таблица консоли Go пуста — возможно, изменилась структура страницы")
+    _warn_unpaired_go_models(tables)
+    return tables
 
 
-def parse_go(soup: BeautifulSoup) -> dict[str, ModelTable]:
-    """Парсит таблицы лимитов запросов всех планов Go (вкладки на странице).
+def _is_zero(value: object) -> bool:
+    """True для числового нуля (bool — не число, исключается)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+
+
+def _fmt_price(value: float) -> str:
+    """Число цены как в JSON: 0.15 → «0.15», 3.0 → «3»."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _price_or_dash(value: object) -> str:
+    """Цена числом как в JSON; отсутствие/нечисло → «-»."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _fmt_price(value)
+    return "-"
+
+
+def _select_cache_write(value: object) -> str:
+    """Выбор cached_write из JSON: число → как есть; словарь — как на сайте.
+
+    Порядок сайта: «5m» → «30m» → первое значение с ключом, отличным от «12h»;
+    отсутствие/null/нечисло → «-».
+    """
+    if isinstance(value, bool):
+        return "-"
+    if isinstance(value, (int, float)):
+        return _fmt_price(value)
+    if isinstance(value, dict):
+        for key in ("5m", "30m"):
+            item = value.get(key)
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                return _fmt_price(item)
+        for key, item in value.items():
+            if key == "12h":
+                continue
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                return _fmt_price(item)
+    return "-"
+
+
+def parse_go_prices(payload: dict) -> ModelTable:
+    """Парсит JSON https://opencode.ai/inference/go/v1/models в таблицу цен.
+
+    Цены одинаковы для Go и Go Plus, поэтому источник один (GoPrices).
+    Ключи — norm id (lower().strip()), как в parse_go_console, чтобы запросы
+    и цены одной модели группировались в один блок уведомления.
+
+    Free-модель — только если все цены нулевые (input/output/cached-read 0,
+    write отсутствует/null/0 — бесплатные модели write не указывают вовсе);
+    тогда все четыре поля — «Free». Так же, как ZenPricing._is_free
+    в opencode_limits_prices.py считает бесплатной модель с Input «free»,
+    здесь числовой 0 во всех полях — единственный признак «Free».
+
+    monthly_usage из JSON игнорируется: лимиты запросов и месячный лимит в $
+    берутся из консоли; ключ go-teams внутри monthly_usage не отслеживается —
+    Teams удалён.
 
     Returns:
-        Словарь {ключ вкладки: {модель: {"за 5 часов", "в неделю", "в месяц"}}}.
+        Словарь {id: {вход, выход, cached_read, cached_write}} ценами-строками
+        (числа как в JSON; отсутствие → «-»).
 
     Raises:
-        RuntimeError: вкладка или таблица не найдены, таблица пуста
-            (структура страницы изменилась).
+        TypeError: нет списка data; RuntimeError: список пуст
+            (структура API изменилась).
     """
-    models = {}
-    _warn_extra_plan_panels(soup, "requests")
-    for plan in GO_PLANS:
-        table = _plan_panel_table(soup, "requests", plan)
-        data = _parse_request_table(table)
-        if not data:
-            raise RuntimeError(
-                f"Таблица запросов Go пуста для плана «{plan}» — "
-                "возможно, изменилась структура страницы"
-            )
-        models[plan] = data
-    return models
-
-
-def parse_go_pricing(soup: BeautifulSoup) -> dict[str, ModelTable]:
-    """Парсит таблицы цен всех планов Go (вкладки на странице).
-
-    Returns:
-        Словарь {ключ вкладки: {модель: {вход, выход, cached_read,
-        cached_write, monthly_limit}}}.
-
-    Raises:
-        RuntimeError: вкладка или таблица не найдены, таблица пуста
-            (структура страницы изменилась).
-    """
-    models = {}
-    _warn_extra_plan_panels(soup, "pricing")
-    for plan in GO_PLANS:
-        table = _plan_panel_table(soup, "pricing", plan)
-        data = _parse_price_table(table)
-        if not data:
-            raise RuntimeError(
-                f"Таблица цен Go пуста для плана «{plan}» — возможно, изменилась структура страницы"
-            )
-        models[plan] = data
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise TypeError("В ответе API нет списка data — возможно, изменилась структура API")
+    models: ModelTable = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        key = _norm_model_id(str(item.get("id", "")))
+        if not key:
+            continue
+        cost = item.get("cost")
+        cost = cost if isinstance(cost, dict) else {}
+        text = cost.get("text")
+        text = text if isinstance(text, dict) else {}
+        inp = text.get("input")
+        inp = inp if isinstance(inp, dict) else {}
+        out = text.get("output")
+        out = out if isinstance(out, dict) else {}
+        cache = inp.get("cache")
+        cache = cache if isinstance(cache, dict) else {}
+        in_price = inp.get("price")
+        out_price = out.get("price")
+        read = cache.get("read")
+        write = cache.get("write")
+        if (
+            _is_zero(in_price)
+            and _is_zero(out_price)
+            and _is_zero(read)
+            and (write is None or _is_zero(write))
+        ):
+            models[key] = {
+                "вход": "Free",
+                "выход": "Free",
+                "cached_read": "Free",
+                "cached_write": "Free",
+            }
+        else:
+            models[key] = {
+                "вход": _price_or_dash(in_price),
+                "выход": _price_or_dash(out_price),
+                "cached_read": _price_or_dash(read),
+                "cached_write": _select_cache_write(write),
+            }
+    if not models:
+        raise RuntimeError("API вернул пустой список моделей — возможно, изменилась структура API")
     return models
 
 
@@ -611,11 +695,11 @@ def _group_title(display: str, base: str) -> str:
 
 def _render_values(source: str, values: dict[str, str]) -> str:
     """Человекочитаемые лимиты/цены модели для блоков «Появились»/«Пропали»."""
-    if source in ("Go", "GoPlus", "GoTeams"):
-        keys = ("за 5 часов", "в неделю", "в месяц")
+    if source in ("Go", "GoPlus"):
+        keys = ("за 5 часов", "месячный лимит")
         parts = [f"{_REQUEST_SHORT[k]} — {values[k]}" for k in keys if k in values]
     else:
-        keys = ("вход", "выход", "cached_read", "cached_write", "monthly_limit")
+        keys = ("вход", "выход", "cached_read", "cached_write")
         parts = [f"{_PRICE_DISPLAY[k]} {values[k]}" for k in keys if k in values]
     return ", ".join(parts) if parts else "(нет)"
 
@@ -887,22 +971,22 @@ def main() -> int:
     setup_logging()
 
     fresh: dict[str, SourceData] = {}
-    for source, url in PAGES.items():
-        html = fetch_html(url, HTTP_TIMEOUT)
-        soup = BeautifulSoup(html, "html.parser")
-        if source == "Go":
-            go_requests = parse_go(soup)
-            go_prices = parse_go_pricing(soup)
-            for plan, source, price_source in (
-                ("go", "Go", "GoPrices"),
-                ("go-plus", "GoPlus", "GoPlusPrices"),
-                ("go-teams", "GoTeams", "GoTeamsPrices"),
-            ):
-                fresh[source] = {"models": go_requests[plan]}
-                fresh[price_source] = {"models": go_prices[plan]}
-        else:
-            models, deprecated = parse_zen(soup)
-            fresh["Zen"] = {"models": models, "deprecated": deprecated}
+    # Лимиты запросов Go/Go Plus — из консоли (tr[data-model]).
+    console_html = fetch_html(GO_CONSOLE_URL, HTTP_TIMEOUT)
+    go_tables = parse_go_console(BeautifulSoup(console_html, "html.parser"))
+    fresh["Go"] = {"models": go_tables["go"]}
+    fresh["GoPlus"] = {"models": go_tables["go-plus"]}
+    # Цены (общие для Go и Go Plus) — из JSON API.
+    api_text = fetch_html(GO_MODELS_API_URL, HTTP_TIMEOUT)
+    try:
+        api_payload = json.loads(api_text)
+    except json.JSONDecodeError as err:
+        raise RuntimeError(f"API Go-моделей вернул не JSON: {err}") from err
+    fresh["GoPrices"] = {"models": parse_go_prices(api_payload)}
+    # Console Models (Zen) — как раньше, со страницы документации.
+    zen_html = fetch_html(PAGES["Zen"], HTTP_TIMEOUT)
+    models, deprecated = parse_zen(BeautifulSoup(zen_html, "html.parser"))
+    fresh["Zen"] = {"models": models, "deprecated": deprecated}
 
     now = datetime.now().astimezone()
     now_iso = now.isoformat(timespec="seconds")
