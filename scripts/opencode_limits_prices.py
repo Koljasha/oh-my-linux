@@ -17,7 +17,9 @@ import json
 import os
 import re
 import sys
+from decimal import Decimal
 from html.parser import HTMLParser
+from typing import ClassVar
 from urllib.request import Request, urlopen
 
 URL_GO_HTML = "https://opencode.ai/console/go"
@@ -374,12 +376,17 @@ class GoLimits:
         self._limits: dict[str, dict[str, str]] = {row["id"]: row for row in html_rows}
         self._prices: dict[str, dict[str, str]] = {}
         self._api_names: dict[str, str] = {}
+        self._multipliers: dict[str, list] = {}
         for model in api_models:
             key = str(model.get("id", "")).lower()
             self._prices[key] = self._price_record(model)
             name = model.get("name")
             if name:
                 self._api_names[key] = str(name)
+            cost = model.get("cost")
+            mults = cost.get("multipliers") if isinstance(cost, dict) else None
+            if isinstance(mults, list) and mults:
+                self._multipliers[key] = mults
 
     @classmethod
     def _select_cache_write(cls, cache: dict) -> int | float | None:
@@ -438,6 +445,179 @@ class GoLimits:
             return {key: "Free" for key in raw}
         return {key: ("-" if value is None else str(value)) for key, value in raw.items()}
 
+    _DAY_ORDER = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+    _DAY_SHORT: ClassVar[dict[str, str]] = {
+        "mon": "Mon",
+        "tue": "Tue",
+        "wed": "Wed",
+        "thu": "Thu",
+        "fri": "Fri",
+        "sat": "Sat",
+        "sun": "Sun",
+    }
+    _TIME = re.compile(r"^\d{2}:\d{2}$")
+    _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+    @classmethod
+    def _describe_days(cls, spec) -> str | None:
+        """Дни из when.utc_days: mon..fri → "Weekdays", sat+sun → "Weekends",
+        иначе перечисление в порядке недели. Неизвестная форма → None."""
+        if not isinstance(spec, dict) or set(spec) != {"in"}:
+            return None
+        days = spec["in"]
+        if not isinstance(days, list) or not days:
+            return None
+        codes = [str(day).lower() for day in days]
+        if any(code not in cls._DAY_SHORT for code in codes):
+            return None
+        unique = set(codes)
+        if unique == {"mon", "tue", "wed", "thu", "fri"}:
+            return "Weekdays"
+        if unique == {"sat", "sun"}:
+            return "Weekends"
+        return ", ".join(cls._DAY_SHORT[code] for code in cls._DAY_ORDER if code in unique)
+
+    @classmethod
+    def _describe_hours(cls, spec) -> list[str] | None:
+        """Интервалы из when.any: [{"all": [{utc_hours gte}, {utc_hours lt}]}, ...]
+        → ["01:00–04:00", ...] (en-dash). Неизвестная форма → None."""
+        if not isinstance(spec, list) or not spec:
+            return None
+        intervals = []
+        for item in spec:
+            if not isinstance(item, dict) or set(item) != {"all"}:
+                return None
+            conds = item["all"]
+            if not isinstance(conds, list) or len(conds) != 2:
+                return None
+            start = end = None
+            for cond in conds:
+                if not isinstance(cond, dict) or set(cond) != {"utc_hours"}:
+                    return None
+                inner = cond["utc_hours"]
+                if not isinstance(inner, dict) or set(inner) not in ({"gte"}, {"lt"}):
+                    return None
+                op, value = next(iter(inner.items()))
+                if not isinstance(value, str):
+                    return None
+                if not cls._TIME.match(value):
+                    return None
+                if op == "gte":
+                    start = value
+                else:
+                    end = value
+            if start is None or end is None:
+                return None
+            intervals.append(f"{start}\u2013{end}")
+        return intervals
+
+    @classmethod
+    def _describe_date(cls, spec) -> str | None:
+        """Дата из when.date: {"gte": "2026-12-01"} → "from 2026-12-01".
+
+        Выбор зафиксирован: базовая цена в API уже идёт со скидкой, а множитель
+        начинает действовать С указанной даты (конец скидки), отсюда "from",
+        а не "until". Неизвестная форма → None."""
+        if not isinstance(spec, dict) or set(spec) != {"gte"}:
+            return None
+        value = spec["gte"]
+        if not isinstance(value, str) or not cls._DATE.match(value):
+            return None
+        return f"from {value}"
+
+    @classmethod
+    def _describe_when(cls, when) -> str | None:
+        """Описание when множителя: "Peak hours, Weekdays 01:00–04:00 UTC",
+        "from 2026-12-01" и т.п. Неизвестные ключи/формы → None (fallback "×N")."""
+        if not isinstance(when, dict) or any(
+            key not in ("utc_days", "any", "date") for key in when
+        ):
+            return None
+        days = None
+        if "utc_days" in when:
+            days = cls._describe_days(when["utc_days"])
+            if days is None:
+                return None
+        intervals = None
+        if "any" in when:
+            intervals = cls._describe_hours(when["any"])
+            if intervals is None:
+                return None
+        date_part = None
+        if "date" in when:
+            date_part = cls._describe_date(when["date"])
+            if date_part is None:
+                return None
+        parts = []
+        if intervals:
+            parts.append("Peak hours")
+            if days:
+                parts.append(f"{days} {', '.join(intervals)} UTC")
+            else:
+                parts.append(f"{', '.join(intervals)} UTC")
+        elif days:
+            parts.append(days)
+        if date_part:
+            parts.append(date_part)
+        return ", ".join(parts) if parts else None
+
+    @staticmethod
+    def _factor_str(factor: float) -> str:
+        """Фактор строкой без висячего ".0": 2.0 → "2"."""
+        if isinstance(factor, float) and factor.is_integer():
+            return str(int(factor))
+        return str(factor)
+
+    @classmethod
+    def _multiply(cls, price: str, factor: float) -> str:
+        """Базовая цена × factor через Decimal; "-" остаётся "-", висячие нули убираются."""
+        if price == "-":
+            return "-"
+        result = Decimal(price) * Decimal(str(factor))
+        text = format(result, "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text if text else "0"
+
+    def _peak_rows(self, key: str) -> list[list[str]]:
+        """Peak-строки модели: по одной на каждый distinct factor+when.
+
+        Цены — базовые × factor. "Free"-строки множителей не имеют — пропускаются.
+        Нераспознанный when — fallback-имя "«display», ×N"."""
+        price = self._prices.get(key)
+        if price is None or all(value == "Free" for value in price.values()):
+            return []
+        seen: set[tuple[str, str]] = set()
+        rows: list[list[str]] = []
+        display = self._display(key)
+        for entry in self._multipliers.get(key, []):
+            if not isinstance(entry, dict):
+                continue
+            factor = entry.get("factor")
+            if isinstance(factor, bool) or not isinstance(factor, (int, float)):
+                continue
+            when = entry.get("when")
+            try:
+                canon = json.dumps(when, sort_keys=True, ensure_ascii=False)
+            except TypeError:
+                continue
+            dedup = (self._factor_str(factor), canon)
+            if dedup in seen:
+                continue
+            seen.add(dedup)
+            desc = self._describe_when(when)
+            label = desc if desc else f"×{self._factor_str(factor)}"
+            rows.append(
+                [
+                    f"{display}, {label}",
+                    self._multiply(price["Input"], factor),
+                    self._multiply(price["Output"], factor),
+                    self._multiply(price["Cached Read"], factor),
+                    self._multiply(price["Cached Write"], factor),
+                ]
+            )
+        return rows
+
     _FIRST_NUMBER = re.compile(r"\d[\d \u2009\u00a0,]*\d|\d")
 
     @classmethod
@@ -464,7 +644,7 @@ class GoLimits:
         return math.floor(rounded / factor + 0.5) * factor
 
     def _calc(self, est_cell: str | None, mult: float) -> str:
-        """Расчётная колонка "~": mult × оценка Go за 5 ч; "∞" → "~∞", нечисло → "-"."""
+        """Расчётная колонка "~": mult × оценка 5 ч того же плана; "∞" → "~∞", нечисло → "-"."""
         if est_cell is not None and est_cell.strip() == "∞":
             return "~∞"
         number = self._est_number(est_cell)
@@ -528,11 +708,13 @@ class GoLimits:
         return NumberFormatter.with_thousands(value)
 
     def limits_header(self) -> list[str]:
-        """Шапка таблицы лимитов: оценки 5 ч, расчётные ~нед/~мес,
-        месячные лимиты в $ и кратность Plus/Go (только для 5 ч)."""
+        """Шапка таблицы лимитов: группы Go и Plus (оценка 5 ч + расчётные ~нед/~мес
+        из оценки 5 ч того же плана), затем месячные лимиты в $ и кратность Plus/Go (по 5 ч)."""
         return [
             "Model",
             "Go: 5 ч",
+            "~нед",
+            "~мес",
             "Plus: 5 ч",
             "~нед",
             "~мес",
@@ -542,15 +724,17 @@ class GoLimits:
         ]
 
     def limits_colors(self) -> list[str]:
-        """Цвета колонок таблицы лимитов: колонки Go с сайта — dim yellow,
+        """Цвета колонок таблицы лимитов: все три Go-колонки запросов — dim yellow,
         остальные кроме Model — светло-серые."""
         return [
             "",
             GO_LIMIT_COLOR,
-            OTHER_COLOR,
-            OTHER_COLOR,
-            OTHER_COLOR,
             GO_LIMIT_COLOR,
+            GO_LIMIT_COLOR,
+            OTHER_COLOR,
+            OTHER_COLOR,
+            OTHER_COLOR,
+            OTHER_COLOR,
             OTHER_COLOR,
             OTHER_COLOR,
         ]
@@ -565,15 +749,17 @@ class GoLimits:
         for key in self._ordered_keys():
             record = self._limits.get(key)
             if record is None:
-                rows.append([self._display(key), "-", "-", "-", "-", "-", "-", "-"])
+                rows.append([self._display(key), "-", "-", "-", "-", "-", "-", "-", "-", "-"])
                 continue
             rows.append(
                 [
                     record["display"],
                     self._fmt(record["go_est"]),
-                    self._fmt(record["plus_est"]),
                     self._calc(record["go_est"], self._WEEK_MULT),
                     self._calc(record["go_est"], self._MONTH_MULT),
+                    self._fmt(record["plus_est"]),
+                    self._calc(record["plus_est"], self._WEEK_MULT),
+                    self._calc(record["plus_est"], self._MONTH_MULT),
                     self._fmt(record["go_monthly"]),
                     self._fmt(record["plus_monthly"]),
                     self._ratio(record["go_est"], record["plus_est"]),
@@ -592,7 +778,8 @@ class GoLimits:
     def pricing_rows(self) -> list[list[str]]:
         """Строки таблицы цен в порядке _ordered_keys() — том же, что у лимитов.
 
-        Модель без пары в API получает "-" в ценовых колонках.
+        Модель без пары в API получает "-" в ценовых колонках. После базовой
+        строки модели с множителями идут её peak-строки (см. _peak_rows).
         """
         rows: list[list[str]] = []
         for key in self._ordered_keys():
@@ -609,6 +796,7 @@ class GoLimits:
                         price["Cached Write"],
                     ]
                 )
+                rows.extend(self._peak_rows(key))
         return rows
 
 
@@ -665,13 +853,12 @@ class OpenCodeReport:
         self._use_color = use_color
 
     def _limits_separators(self) -> list[str]:
-        """Разделители таблицы лимитов: групповые после оценок 5 ч,
-        после расчётных ~ и перед кратностью."""
-        header = self._limits.limits_header()
-        separators = [self.COLUMN_SEPARATOR] * (len(header) - 1)
-        separators[header.index("~нед") - 1] = self.GROUP_SEPARATOR
-        separators[header.index("Go $/мес") - 1] = self.GROUP_SEPARATOR
-        separators[header.index("Plus/Go") - 1] = self.GROUP_SEPARATOR
+        """Разделители таблицы лимитов: групповые после "~мес" Plus-группы
+        (перед "$/мес") и перед кратностью Plus/Go. Позиции фиксированы:
+        0 Model, 1-3 Go, 4-6 Plus, 7-8 $/мес, 9 Plus/Go."""
+        separators = [self.COLUMN_SEPARATOR] * (len(self._limits.limits_header()) - 1)
+        separators[6] = self.GROUP_SEPARATOR
+        separators[8] = self.GROUP_SEPARATOR
         return separators
 
     def _pricing_separators(self) -> list[str]:
@@ -691,7 +878,8 @@ class OpenCodeReport:
         plans = ", ".join(f"{GO_PLAN_LABEL[plan]} ({GO_PLAN_PRICE[plan]})" for plan in GO_PLAN_KEYS)
         title = (
             f"Go-планы: {plans} — лимиты (5-часовой ≈20% месячного, недельный = 50% по docs):\n"
-            "'~мес' и '~нед' — расчёт из оценки 5 ч (×5 и ×2.5 по docs), на сайте их нет"
+            "'~нед' и '~мес' каждой группы — расчёт из оценки 5 ч того же плана"
+            " (×2.5 и ×5 по docs), на сайте их нет"
         )
         return f"{title}\n{table}"
 
