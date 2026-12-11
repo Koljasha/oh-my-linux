@@ -18,7 +18,8 @@
 
 set -euo pipefail
 
-if ! getopt --version | grep -q "util-linux"; then
+getopt_version=$(getopt --version 2>/dev/null) || getopt_version=""
+if [[ "$getopt_version" != *util-linux* ]]; then
     echo "ОШИБКА: требуется GNU getopt (пакет util-linux). BSD-версия не поддерживается." >&2
     exit 1
 fi
