@@ -21,6 +21,7 @@
 | `opencode_limits_prices.py` | Печатает отчёт по OpenCode: цены Console Models (бывш. Zen) и единая таблица лимитов/цен Go, Go Plus и Go Teams (парсит opencode.ai/docs) | только stdlib Python |
 | `opencode_monitor.py` | Мониторит таблицы OpenCode Go, Go Plus, Go Teams и Console Models (бывш. Zen) по cron, хранит снапшот в `state.json`, шлёт изменения в Telegram | `requests`, `beautifulsoup4`, файл `.env` с `TG_BOT_TOKEN` и `TG_CHAT_ID` (не коммитить!) |
 | `steam_discount.py` | Парсит распродажу Steam: `-p` пишет `steam.csv`, `-s 1/2` показывает игры со 100% скидкой | `requests`, `beautifulsoup4` |
+| `systemd_service_menu.sh` | Универсальный пульт одного systemd-сервиса: интерактивное меню по состоянию (запуск/перезапуск/остановка/логи, индикатор автозапуска), скоуп user или global (для global sudo подставляется сам); после действия показывает статус и выходит, после логов возвращает меню | bash 4+, systemd; для global — sudo |
 | `telemt_setup.py` | Установщик/менеджер приватного MTProto-прокси telemt: install/update/upgrade (самообновление + converge)/link/remove, таймер автообновления, безопасный `--dry-run` | только stdlib Python; Debian/Ubuntu, root, `ufw` |
 | `time_replay_counter.sh` | Генерирует временные метки `MM:SS.ss` с дробными шагами (`--step` или `--count`, взаимоисключающие) | bash + GNU `getopt` (util-linux), `bc` |
 | `twitter_del_tweets.py` | Список (и удаление с `--no-dry-run`) твитов через legacy Twitter API v1.1 | `requests`, `requests_oauthlib`, локальный `config.py` с ключами Twitter (не коммитить, шаблон в начале скрипта) |
@@ -52,6 +53,7 @@ bash scripts/delete_random_file.sh --help
 bash scripts/lightroom_rename_images.sh --help
 python3 scripts/mouse_mover_setup.py --help
 bash scripts/opencode_ollama_cloud_free.sh --help
+bash scripts/systemd_service_menu.sh --help
 bash scripts/time_replay_counter.sh --time=1:30 --step=10
 python3 scripts/opencode_limits_prices.py
 python3 scripts/opencode_monitor.py
