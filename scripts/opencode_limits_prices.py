@@ -217,18 +217,20 @@ class PageParser:
 class ConsoleGoHtml:
     """Парсит таблицу лимитов со страницы https://opencode.ai/console/go.
 
-    Таблица зарендерена в HTML: 32 строки `<tr data-model="<id>" ...>`, в каждой
+    Таблица зарендерена в HTML: строки `<tr data-model="<id>" ...>`, в каждой
     имя в `<span class="console-go-models-model-name">` и ДВА `<span class="sr-only">`:
     "Go: <est5h>; Go Plus: <est5h2>" (оценка запросов за 5 часов, у бесплатных "∞")
     и "Go: $<m>; Go Plus: $<m2>" (месячный лимит в долларах, у бесплатных "∞").
-    Значения хранятся СТРОКАМИ как на сайте ("98", "1,580", "$15", "∞").
-    Парсятся только sr-only спаны — разметка баров игнорируется.
+    Кроме них в строке бывают служебные sr-only пометки («Limited time»,
+    «Limited regions») — они не совпадают с шаблоном «Go: …; Go Plus: …»
+    и отбрасываются. Значения хранятся СТРОКАМИ как на сайте
+    ("98", "1,580", "$15", "∞"). Разметка баров игнорируется.
     """
 
     _ROW = re.compile(r'<tr\b[^>]*data-model="([^"]+)"[^>]*>(.*?)</tr>', re.DOTALL | re.IGNORECASE)
     _NAME = re.compile(r'<span class="console-go-models-model-name"[^>]*>(.*?)</span>', re.DOTALL)
     _SR = re.compile(r'<span class="sr-only">(.*?)</span>', re.DOTALL)
-    _SPLIT = re.compile(r"Go:\s*(.*?);\s*Go Plus:\s*(.*)", re.DOTALL)
+    _PAIR = re.compile(r"Go:\s*(.*?);\s*Go Plus:\s*(.*)", re.DOTALL)
 
     def __init__(self, page: str):
         self.rows: list[dict[str, str]] = []
@@ -237,19 +239,18 @@ class ConsoleGoHtml:
             body = match.group(2)
             name_match = self._NAME.search(body)
             display = name_match.group(1).strip() if name_match else model_id
-            sr = self._SR.findall(body)
-            if len(sr) < 2:
+            pairs = []
+            for text in self._SR.findall(body):
+                pair = self._PAIR.fullmatch(" ".join(text.split()))
+                if pair is not None:
+                    pairs.append(pair)
+            if len(pairs) < 2:
                 raise RuntimeError(
-                    f"В строке модели {model_id!r} нет двух sr-only спанов"
+                    f"В строке модели {model_id!r} найдено sr-only спанов"
+                    f" вида 'Go: …; Go Plus: …': {len(pairs)} из 2"
                     " — структура страницы изменилась"
                 )
-            first = self._SPLIT.search(" ".join(sr[0].split()))
-            second = self._SPLIT.search(" ".join(sr[1].split()))
-            if first is None or second is None:
-                raise RuntimeError(
-                    f"В строке модели {model_id!r} sr-only спаны не вида"
-                    " 'Go: …; Go Plus: …' — структура страницы изменилась"
-                )
+            first, second = pairs[0], pairs[1]
             self.rows.append(
                 {
                     "id": model_id,

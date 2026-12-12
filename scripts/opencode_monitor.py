@@ -12,7 +12,8 @@ state.json + Telegram), разрез на модули только усложн
 https://opencode.ai/console/go (таблица моделей: относительные лимиты
 запросов за 5 часов и месячный лимит в $ для Go и Go Plus;
 строки tr[data-model], имя в span.console-go-models-model-name,
-два span.sr-only: «Go: <est>; Go Plus: <est2>» и «Go: $<m>; Go Plus: $<m2>»)
+два span.sr-only: «Go: <est>; Go Plus: <est2>» и «Go: $<m>; Go Plus: $<m2>»,
+служебные пометки «Limited time/regions» игнорируются)
 https://opencode.ai/inference/go/v1/models (JSON: цены за 1M токенов, общие
 для Go и Go Plus — вход/выход/cached read/cached write)
 https://opencode.ai/docs/console/models/ (цены Console Models и устаревание)
@@ -413,9 +414,11 @@ def parse_go_console(soup: BeautifulSoup) -> dict[str, ModelTable]:
     Каждая строка tr[data-model] содержит имя модели
     (span.console-go-models-model-name) и два span.sr-only: относительные
     лимиты («Go: 98; Go Plus: 392») и месячный лимит в долларах
-    («Go: $15; Go Plus: $60», у бесплатных «∞»). Различение span'ов — по
-    наличию «$»; у бесплатных оба span без «$» — тогда по позиции
-    (первый — лимиты, второй — месячный лимит; значения там одинаковые).
+    («Go: $15; Go Plus: $60», у бесплатных «∞»). В строке бывают и служебные
+    sr-only пометки («Limited time», «Limited regions») — они отбрасываются:
+    обоих планов не дают. Различение span'ов — по наличию «$»;
+    у бесплатных оба span без «$» — тогда по позиции (первый — лимиты,
+    второй — месячный лимит; значения там одинаковые).
 
     Returns:
         Словарь {"go": {id: {"за 5 часов", "месячный лимит"}},
@@ -440,7 +443,7 @@ def parse_go_console(soup: BeautifulSoup) -> dict[str, ModelTable]:
         spans = [
             _normalize(sp.get_text(" ", strip=True)) for sp in tr.find_all("span", class_="sr-only")
         ]
-        cands = [p for p in (_parse_go_pair_span(t) for t in spans) if p]
+        cands = [p for p in (_parse_go_pair_span(t) for t in spans) if set(p) == set(GO_PLANS)]
         monthly = [p for p in cands if any("$" in v for v in p.values())]
         estimates = [p for p in cands if not any("$" in v for v in p.values())]
         if monthly and estimates:
