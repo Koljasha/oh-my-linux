@@ -8,9 +8,16 @@
 Хостом изменения при доработках остаётся копия в /tmp/opencode или правка по
 частям через edit.
 
-Источники: https://opencode.ai/console/go (HTML таблицы лимитов),
+Публичные страницы таблиц (выводятся в отчёте):
+https://opencode.ai/console/models (цены Console Models),
+https://opencode.ai/console/go#pricing (цены Go/Go Plus),
+https://opencode.ai/console/go#limits (лимиты Go/Go Plus).
+
+Фактические источники данных для парсинга (могут отличаться от публичных страниц):
+https://opencode.ai/console/go (HTML лимитов; фрагмент #limits на сервер не шлётся),
 https://opencode.ai/inference/go/v1/models (JSON цен),
-https://opencode.ai/docs/console/models/ (таблица цен Models).
+https://opencode.ai/docs/console/models/ (полная таблица цен Models и таблица
+устаревания; /console/models — каноничная публичная страница с последними моделями).
 """
 
 import json
@@ -22,10 +29,16 @@ from html.parser import HTMLParser
 from typing import ClassVar
 from urllib.request import Request, urlopen
 
+# Фактические источники данных (адреса запросов).
 URL_GO_HTML = "https://opencode.ai/console/go"
 URL_GO_API = "https://opencode.ai/inference/go/v1/models"
 URL_MODELS = "https://opencode.ai/docs/console/models/"
 URL_ZEN = URL_MODELS  # алиас для совместимости: страница Zen переехала на Console Models
+
+# Публичные страницы таблиц (печатаются в отчёте перед соответствующей таблицей).
+URL_GO_LIMITS = "https://opencode.ai/console/go#limits"
+URL_GO_PRICING = "https://opencode.ai/console/go#pricing"
+URL_CONSOLE_MODELS = "https://opencode.ai/console/models"
 
 # Таблица Models ищется по шапке (дополнительные колонки поиску не мешают).
 ZEN_PRICING_HEADERS = {"Model", "Input", "Output", "Cached Read", "Cached Write"}
@@ -215,7 +228,7 @@ class PageParser:
 
 
 class ConsoleGoHtml:
-    """Парсит таблицу лимитов со страницы https://opencode.ai/console/go.
+    """Парсит таблицу лимитов со страницы https://opencode.ai/console/go#limits.
 
     Таблица зарендерена в HTML: строки `<tr data-model="<id>" ...>`, в каждой
     имя в `<span class="console-go-models-model-name">` и ДВА `<span class="sr-only">`:
@@ -902,7 +915,7 @@ class OpenCodeReport:
             "'~нед' и '~мес' каждой группы — расчёт из оценки 5 ч того же плана"
             " (×2.5 и ×5 по docs), на сайте их нет"
         )
-        return f"{title}\n{table}"
+        return f"{title}\n{URL_GO_LIMITS}\n{table}"
 
     def _render_go_pricing(self) -> str:
         """Возвращает таблицу цен Go и Go Plus с заголовком."""
@@ -914,7 +927,7 @@ class OpenCodeReport:
             separators=self._pricing_separators(),
             column_colors=colors,
         )
-        return f"Go-планы: цены за 1M токенов (одинаковы для Go и Go Plus; порядок строк — как в таблице лимитов):\n{table}"
+        return f"Go-планы: цены за 1M токенов (одинаковы для Go и Go Plus; порядок строк — как в таблице лимитов):\n{URL_GO_PRICING}\n{table}"
 
     def _render_zen(self) -> str:
         """Возвращает таблицу цен Models с заголовком."""
@@ -924,7 +937,7 @@ class OpenCodeReport:
             if self._use_color
             else None
         )
-        return f"{title}\n{TableRenderer.render(self._zen.header, self._zen.sorted_rows(), column_colors=column_colors)}"
+        return f"{title}\n{URL_CONSOLE_MODELS}\n{TableRenderer.render(self._zen.header, self._zen.sorted_rows(), column_colors=column_colors)}"
 
     def render(self) -> str:
         """Возвращает полный отчёт: таблица Models, затем цены и лимиты планов Go.

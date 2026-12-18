@@ -8,15 +8,23 @@ state.json + Telegram), разрез на модули только усложн
 на хост. При доработках держим разделы в текущем порядке
 (константы → env/log → fetch/парсинг → diff/сообщение → state/main).
 
-Скрипт периодически (cron) проверяет:
-https://opencode.ai/console/go (таблица моделей: относительные лимиты
+Публичные страницы таблиц (для человека):
+https://opencode.ai/console/go#limits — лимиты Go/Go Plus,
+https://opencode.ai/console/go#pricing — цены Go/Go Plus,
+https://opencode.ai/console/models — цены Console Models.
+
+Скрипт периодически (cron) проверяет (фактические источники данных):
+https://opencode.ai/console/go#limits (таблица моделей: относительные лимиты
 запросов за 5 часов и месячный лимит в $ для Go и Go Plus;
 строки tr[data-model], имя в span.console-go-models-model-name,
 два span.sr-only: «Go: <est>; Go Plus: <est2>» и «Go: $<m>; Go Plus: $<m2>»,
-служебные пометки «Limited time/regions» игнорируются)
+служебные пометки «Limited time/regions» игнорируются; фрагмент #limits
+клиентом не отправляется — страница та же)
 https://opencode.ai/inference/go/v1/models (JSON: цены за 1M токенов, общие
 для Go и Go Plus — вход/выход/cached read/cached write)
-https://opencode.ai/docs/console/models/ (цены Console Models и устаревание)
+https://opencode.ai/docs/console/models/ (полные цены Console Models и
+таблица устаревания; /console/models — каноничная публичная страница,
+только последние модели)
 хранит снапшот в state.json и при изменениях
 (появление/пропажа моделей, смена Free → платная, изменение лимитов, цен,
 устаревание) шлёт уведомление в Telegram.
@@ -72,11 +80,13 @@ HTTP_TIMEOUT = 30
 
 DEFAULT_UA = "Mozilla/5.0 (X11; Linux x86_64) opencode-price-monitor/1.0"
 
-GO_CONSOLE_URL = "https://opencode.ai/console/go"
+GO_CONSOLE_URL = "https://opencode.ai/console/go#limits"
 GO_MODELS_API_URL = "https://opencode.ai/inference/go/v1/models"
 
 PAGES = {
     # Ключ "Zen" оставлен ради совместимости state.json; страница переехала на Console Models.
+    # Каноничная публичная страница — https://opencode.ai/console/models, но полная
+    # таблица цен и таблица устаревания есть только на docs/console/models/.
     "Zen": "https://opencode.ai/docs/console/models/",
 }
 
@@ -409,7 +419,7 @@ def _warn_unpaired_go_models(tables: dict[str, ModelTable]) -> None:
 
 
 def parse_go_console(soup: BeautifulSoup) -> dict[str, ModelTable]:
-    """Парсит таблицу моделей консоли Go (https://opencode.ai/console/go).
+    """Парсит таблицу моделей консоли Go (https://opencode.ai/console/go#limits).
 
     Каждая строка tr[data-model] содержит имя модели
     (span.console-go-models-model-name) и два span.sr-only: относительные
